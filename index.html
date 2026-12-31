@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VoiceToon AI</title>
+<meta name="claude:search" content="VoiceToon AI is a dark voice and animation studio for Bangla and English. Save voice profiles, play text as speech, transcribe the microphone, and preview a lip-synced 2D cartoon.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Noto+Sans+Bengali:wght@400;600&display=swap" rel="stylesheet">
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script>window.react = window.React;</script>
+<script src="https://cdn.jsdelivr.net/npm/lucide-react@0.383.0/dist/umd/lucide-react.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<style>
+:root{color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:#0F1117;color:#E7E9F0;font-family:Inter,'Noto Sans Bengali',sans-serif}
+.card{background:#1A1D27;border:1px solid #2A2E3D;border-radius:16px;padding:18px}
+.field{width:100%;background:#0F1117;border:1px solid #30354A;border-radius:10px;padding:10px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border-radius:10px;padding:10px 14px;font-weight:600;background:#272B3A;transition:.2s}
+.btn:hover{filter:brightness(1.2)}.btn:disabled{opacity:.4}
+.pri{background:#6366F1;color:#fff}
+:focus-visible{outline:2px solid #A5B4FC;outline-offset:2px}
+</style>
+</head>
+<body>
+<div id="root"><p style="padding:24px">Loading VoiceToon AI…</p></div>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef } = React;
+const { Mic, AudioLines, Type, Captions, Clapperboard, Menu, Play, Square, Upload, Copy, Download, Trash2 } = LucideReact;
+
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+const PRESETS = [
+  { id: "p1", name: "Ayesha, warm narrator", lang: "bn-BD", pitch: 1.2 },
+  { id: "p2", name: "Daniel, calm explainer", lang: "en-US", pitch: 0.85 },
+  { id: "p3", name: "Tuli, cheerful child", lang: "bn-BD", pitch: 1.7 },
+];
+const TABS = [["Voice cloning", AudioLines], ["Text to speech", Type], ["Speech to text", Captions], ["2D animation", Clapperboard]];
+const Label = ({ t, children }) => <label className="block text-sm text-slate-400 space-y-1"><span>{t}</span>{children}</label>;
+const SAMPLES = new Map(); // voice id -> WAV Blob, kept in memory only
+const API = { bn: "ai4bharat/IndicF5", en: "hasanbasbunar/Voice-Cloning-XTTS-v2", token: "" };
+
+async function toWav(blob) {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  try {
+    const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+    const ch = buf.getChannelData(0), n = Math.min(ch.length, buf.sampleRate * 15); // Spaces work best with short clips
+    const v = new DataView(new ArrayBuffer(44 + n * 2));
+    const str = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); str(8, "WAVEfmt "); v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, buf.sampleRate, true);
+    v.setUint32(28, buf.sampleRate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    str(36, "data"); v.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, ch[i])) * 32767, true);
+    return new Blob([v], { type: "audio/wav" });
+  } finally { ctx.close(); }
+}
+
+// Reads the Space's own API description, so argument order is never guessed
+async function cloneSpeech({ space, token, text, lang, sample, transcript, speed, status }) {
+  status("Connecting to AI GPU…");
+  const { Client, handle_file } = await import("https://cdn.jsdelivr.net/npm/@gradio/client@1.15.3/dist/index.min.js");
+  const client = await Client.connect(space.trim(), token ? { token, hf_token: token } : {});
+  const info = await client.view_api();
+  const isAudio = p => /audio/i.test(p.component || "");
+  const found = Object.entries(info.named_endpoints || {}).find(([, e]) => e.parameters.some(isAudio) && e.parameters.some(p => /textbox/i.test(p.component)));
+  if (!found) throw new Error("This Space has no voice cloning endpoint.");
+  const [endpoint, spec] = found;
+  const payload = {}; let audioSet = false;
+  spec.parameters.forEach((p, i) => {
+    const key = p.parameter_name || i, name = `${p.parameter_name} ${p.label}`.toLowerCase();
+    let val = p.parameter_has_default ? p.parameter_default : null;
+    if (isAudio(p)) { if (!audioSet) { val = handle_file(sample); audioSet = true; } }
+    else if (/ref.*(text|transcript)|(text|transcript).*ref/.test(name)) val = transcript;
+    else if (/lang/.test(name)) {
+      const want = lang === "bn" ? /^(bn|bengali|bangla)/i : /^(en|english)/i;
+      const options = p.type?.enum;
+      val = options ? options.find(o => want.test(o)) : lang;
+      if (!val) throw new Error("This Space does not support " + (lang === "bn" ? "Bangla." : "English."));
+    }
+    else if (/speed/.test(name)) val = speed;
+    else if (/textbox/i.test(p.component) && /text|prompt/.test(name)) val = text;
+    payload[key] = val;
+  });
+  status("Cloning voice… waiting in the free queue can take a few minutes.");
+  let timer;
+  const result = await Promise.race([
+    client.predict(endpoint, payload),
+    new Promise((_, no) => { timer = setTimeout(() => no(new Error("timeout")), 240000); }),
+  ]).finally(() => clearTimeout(timer));
+  const out = [].concat(result.data).find(d => d?.url);
+  if (!out) throw new Error("The Space returned no audio.");
+  status("Downloading audio…");
+  const res = await fetch(out.url);
+  if (!res.ok) throw new Error("Audio download failed: " + res.status);
+  return await res.blob();
+}
+
+const explain = e => {
+  const m = String(e?.message || e?.title || e || "");
+  if (/quota|rate|429|exceeded/i.test(m)) return "The free GPU limit is used up. Add a Hugging Face token or try later.";
+  if (/queue|busy|timeout|503/i.test(m)) return "The free server is busy. Try again in a few minutes.";
+  if (/fetch|resolve|load|sleep|config/i.test(m)) return "Could not reach the Space. It may be asleep, renamed or blocked by your network.";
+  return "The Space returned an error: " + (m || "no details given.");
+};
+
+function Clone({ voices, setVoices }) {
+  const [name, setName] = useState(""), [lang, setLang] = useState("bn-BD");
+  const [audio, setAudio] = useState(null), [rec, setRec] = useState(false), [msg, setMsg] = useState("");
+  const mr = useRef(null), alive = useRef(true);
+  useEffect(() => () => { alive.current = false; if (mr.current?.state === "recording") mr.current.stop(); }, []);
+  const record = async () => {
+    if (rec) { mr.current.stop(); return; }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!alive.current) return stream.getTracks().forEach(t => t.stop());
+      const chunks = [];
+      mr.current = new MediaRecorder(stream);
+      mr.current.ondataavailable = e => chunks.push(e.data);
+      mr.current.onstop = () => {
+        stream.getTracks().forEach(t => t.stop()); setRec(false);
+        const blob = new Blob(chunks, { type: mr.current.mimeType });
+        setAudio({ blob, url: URL.createObjectURL(blob), label: "Microphone recording" });
+      };
+      mr.current.start(); setRec(true); setMsg("");
+    } catch { setMsg("The microphone is blocked or unavailable here. Upload an MP3 or WAV instead."); }
+  };
+  const add = async () => {
+    try {
+      const wav = await toWav(audio.blob), id = "v" + Date.now();
+      SAMPLES.set(id, wav);
+      setVoices([...voices, { id, name: name.trim(), lang, pitch: 1, source: audio.label, transcript: transcript.trim() }]);
+      setMsg("Saved. The audio stays in memory until you reload."); setName(""); setTranscript(""); setAudio(null);
+    } catch { setMsg("That audio could not be read. Try an MP3 or WAV."); }
+  };
+  return <div className="grid md:grid-cols-2 gap-4">
+    <div className="card space-y-3">
+      <p className="text-sm text-slate-400">Use your own voice, or one you have permission to clone.</p>
+      <div className="flex flex-wrap gap-2">
+        <label className="btn cursor-pointer"><Upload size={16}/>Upload MP3/WAV
+          <input type="file" accept="audio/*" className="sr-only" onChange={e => { const f = e.target.files[0]; if (f) setAudio({ blob: f, url: URL.createObjectURL(f), label: f.name }); }}/></label>
+        <button className="btn" onClick={record}>{rec ? <Square size={16}/> : <Mic size={16}/>}{rec ? "Stop recording" : "Record"}</button>
+      </div>
+      {audio && <audio controls src={audio.url} className="w-full"/>}
+      <Label t="Voice name"><input className="field" value={name} onChange={e => setName(e.target.value)} placeholder="আমার কণ্ঠ / My voice"/></Label>
+      <Label t="Language"><select className="field" value={lang} onChange={e => setLang(e.target.value)}><option value="bn-BD">Bangla</option><option value="en-US">English</option></select></Label>
+      <Label t="Exact words spoken in the sample (needed for Bangla)"><textarea rows="2" className="field" value={transcript} onChange={e => setTranscript(e.target.value)}/></Label>
+      <button className="btn pri w-full" disabled={!audio || !name.trim()} onClick={add}>Save voice</button>
+      <p role="status" className="text-sm text-indigo-300">{msg}</p>
+    </div>
+    <div className="card space-y-2">
+      <h2 className="font-semibold">My Cloned Voices ({voices.length})</h2>
+      {!voices.length && <p className="text-slate-400 text-sm">Record or upload a sample to add your first voice.</p>}
+      {voices.map(v => <div key={v.id} className="flex items-center justify-between gap-2 border-t border-slate-700 pt-2">
+        <div><div>{v.name}</div><div className="text-xs text-slate-400">{v.lang === "bn-BD" ? "Bangla" : "English"}, {v.source}</div></div>
+        <button className="btn" aria-label={"Delete " + v.name} onClick={() => setVoices(voices.filter(x => x.id !== v.id))}><Trash2 size={15}/></button>
+      </div>)}
+    </div>
+  </div>;
+}
+
+function Tts({ voices }) {
+  const all = [...voices, ...PRESETS];
+  const [id, setId] = useState(all[0].id);
+  const [text, setText] = useState("আসসালামু আলাইকুম। VoiceToon AI-তে স্বাগতম।");
+  const [lang, setLang] = useState("bn");
+  const [s, setS] = useState({ Stability: 50, Similarity: 75, Speed: 1 });
+  const [api, setApi] = useState({ ...API });
+  const [status, setStatus] = useState(""), [error, setError] = useState(""), [out, setOut] = useState(null);
+  const job = useRef(0);
+  useEffect(() => () => { job.current++; window.speechSynthesis?.cancel(); }, []);
+  const setKey = (k, v) => { API[k] = v; setApi({ ...API }); };
+  const voice = all.find(x => x.id === id) || all[0];
+  const fallback = () => {
+    const synth = window.speechSynthesis;
+    if (!synth) return setError("This browser has no built-in speech either. Try Chrome.");
+    synth.cancel();
+    (text.match(/[^.!?।\n]+[.!?।]*/g) || []).forEach(part => {
+      const u = new SpeechSynthesisUtterance(part);
+      u.lang = lang === "bn" ? "bn-BD" : "en-US";
+      const sv = synth.getVoices().find(x => x.lang.startsWith(lang));
+      if (sv) u.voice = sv;
+      u.rate = s.Speed; u.pitch = voice.pitch;
+      synth.speak(u);
+    });
+  };
+  const generate = async () => {
+    setError(""); setOut(null); window.speechSynthesis?.cancel();
+    const sample = SAMPLES.get(voice.id);
+    if (!sample) return setError("This voice has no audio in memory. Upload or record a sample in Voice cloning, or use the browser voice.");
+    if (lang === "bn" && !voice.transcript) return setError("Bangla cloning needs the sample's transcript. Save the voice again with the words spoken in it.");
+    const run = ++job.current;
+    try {
+      const blob = await cloneSpeech({ space: api[lang], token: api.token, text, lang, sample, transcript: voice.transcript || "", speed: s.Speed, status: m => run === job.current && setStatus(m) });
+      if (run !== job.current) return;
+      setOut({ url: URL.createObjectURL(blob), ext: /mpeg|mp3/.test(blob.type) ? "mp3" : "wav" });
+    } catch (e) { if (run === job.current) setError(explain(e)); }
+    if (run === job.current) setStatus("");
+  };
+  return <div className="card space-y-4">
+    <details className="border border-slate-700 rounded-xl p-3">
+      <summary className="cursor-pointer font-semibold">API Settings</summary>
+      <div className="space-y-3 mt-3">
+        <Label t="Bangla Space (URL or owner/name)"><input className="field" value={api.bn} onChange={e => setKey("bn", e.target.value)}/></Label>
+        <Label t="English Space (URL or owner/name)"><input className="field" value={api.en} onChange={e => setKey("en", e.target.value)}/></Label>
+        <Label t="Hugging Face token (optional, not saved)"><input type="password" autoComplete="off" className="field" value={api.token} onChange={e => setKey("token", e.target.value)} placeholder="hf_…"/></Label>
+        <p className="text-xs text-slate-400">Your text and voice sample are sent to the Space you choose.</p>
+      </div>
+    </details>
+    <div className="grid sm:grid-cols-2 gap-3">
+      <Label t="Voice"><select className="field" value={id} onChange={e => setId(e.target.value)}>{all.map(v => <option key={v.id} value={v.id}>{v.name}{SAMPLES.has(v.id) ? " (sample ready)" : ""}</option>)}</select></Label>
+      <Label t="Language"><select className="field" value={lang} onChange={e => setLang(e.target.value)}><option value="bn">Bangla (bn)</option><option value="en">English (en)</option></select></Label>
+    </div>
+    <Label t={`Script (${text.length} characters)`}><textarea rows="8" className="field" value={text} onChange={e => setText(e.target.value)}/></Label>
+    <div className="grid sm:grid-cols-3 gap-4">{Object.keys(s).map(k => <Label key={k} t={`${k}: ${s[k]}${k === "Speed" ? "× (if supported)" : "% (not sent yet)"}`}>
+      <input type="range" className="w-full accent-indigo-500" min={k === "Speed" ? .5 : 0} max={k === "Speed" ? 2 : 100} step={k === "Speed" ? .1 : 1} value={s[k]} onChange={e => setS({ ...s, [k]: +e.target.value })}/></Label>)}</div>
+    <button className="btn pri" disabled={!text.trim() || !!status} onClick={generate}><Play size={16}/>Generate cloned voice</button>
+    {status && <div role="status" className="flex items-center gap-3 text-indigo-300"><span className="h-5 w-5 rounded-full border-2 border-indigo-400 border-t-transparent animate-spin"/>{status}</div>}
+    {error && <div role="alert" className="border border-amber-500 rounded-xl p-3 space-y-2"><p className="text-amber-300">{error}</p>
+      <div className="flex gap-2"><button className="btn" onClick={fallback}><Play size={16}/>Play with browser voice</button><button className="btn" onClick={() => window.speechSynthesis?.cancel()}><Square size={16}/>Stop</button></div></div>}
+    {out && <div className="space-y-2"><audio controls autoPlay src={out.url} className="w-full"/><a className="btn" href={out.url} download={"cloned-voice." + out.ext}><Download size={16}/>Download Cloned Audio</a></div>}
+  </div>;
+}
+
+const today = () => new Date().toDateString();
+const used0 = () => { const u = load("vt-usage", null); return u?.day === today() ? u.used : 0; };
+function Stt() {
+  const [used, setUsed] = useState(used0), [on, setOn] = useState(false), [lang, setLang] = useState("bn-BD");
+  const [text, setText] = useState(""), [file, setFile] = useState(null), [msg, setMsg] = useState("");
+  const rec = useRef(null), tick = useRef(null);
+  const stop = () => { clearInterval(tick.current); const r = rec.current; rec.current = null; r?.stop(); setOn(false); };
+  useEffect(() => () => stop(), []);
+  const start = () => {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) return setMsg("Live transcription isn't supported here. Try Chrome.");
+    if (used0() >= 600) { setUsed(600); return setMsg("Today's 10 minutes are used. It resets tomorrow."); }
+    const r = new SR(); r.lang = lang; r.continuous = true;
+    r.onresult = e => { for (let i = e.resultIndex; i < e.results.length; i++) if (e.results[i].isFinal) setText(t => t + e.results[i][0].transcript + " "); };
+    r.onerror = e => setMsg("Transcription stopped: " + e.error + ". Check microphone permission.");
+    r.onend = () => { if (rec.current === r) stop(); };
+    try { r.start(); } catch { return setMsg("Could not start the microphone."); }
+    rec.current = r; setOn(true); setMsg("");
+    tick.current = setInterval(() => {
+      const n = Math.min(600, used0() + 1); save("vt-usage", { day: today(), used: n }); setUsed(n);
+      if (n >= 600) stop();
+    }, 1000);
+  };
+  const copy = () => navigator.clipboard.writeText(text).then(() => setMsg("Copied."), () => setMsg("Copy is blocked. Select the text and copy it."));
+  const download = async () => {
+    try {
+      const d = await window.claude?.use("downloads");
+      if (!d) { const a = document.createElement("a"); a.href = "data:text/plain;charset=utf-8," + encodeURIComponent(text); a.download = "transcript.txt"; return a.click(); }
+      await d.save({ filename: "transcript.txt", data: text });
+    } catch { setMsg("The file was not saved."); }
+  };
+  return <div className="card space-y-4">
+    <div><div className="flex justify-between text-sm"><span>Daily usage</span><span>{Math.floor(used / 60)}:{String(used % 60).padStart(2, "0")} / 10:00</span></div>
+      <div className="h-2 bg-slate-700 rounded mt-1"><div className="h-2 bg-indigo-500 rounded" style={{ width: used / 6 + "%" }}/></div></div>
+    <div className="flex flex-wrap gap-2">
+      <select className="field !w-auto" aria-label="Language" value={lang} disabled={on} onChange={e => setLang(e.target.value)}><option value="bn-BD">Bangla</option><option value="en-US">English</option></select>
+      <button className="btn pri" onClick={on ? stop : start}>{on ? <Square size={16}/> : <Mic size={16}/>}{on ? "Stop" : "Start live transcription"}</button>
+      <label className="btn cursor-pointer"><Upload size={16}/>Upload audio<input type="file" accept="audio/*" className="sr-only" onChange={e => e.target.files[0] && setFile(URL.createObjectURL(e.target.files[0]))}/></label>
+    </div>
+    {file && <div><audio controls src={file} className="w-full"/><p className="text-sm text-amber-300">File transcription needs a server model, so this file is only played here.</p>{/* TODO: send the file to a Whisper API */}</div>}
+    <textarea rows="8" className="field" aria-label="Transcript" placeholder="Your transcript appears here" value={text} onChange={e => setText(e.target.value)}/>
+    <div className="flex gap-2"><button className="btn" disabled={!text} onClick={copy}><Copy size={16}/>Copy Text</button><button className="btn" disabled={!text} onClick={download}><Download size={16}/>Download TXT</button></div>
+    <p role="status" className="text-sm text-indigo-300">{msg}</p>
+  </div>;
+}
+
+const THEMES = { classroom: ["#31405f", "#8a5a3b"], space: ["#090b24", "#4c4f7a"], park: ["#7cc4f5", "#4f9a52"], studio: ["#2b2350", "#6366F1"] };
+function Animate() {
+  const [prompt, setPrompt] = useState("A boy explaining science in a classroom");
+  const [theme, setTheme] = useState("classroom"), [girl, setGirl] = useState(false);
+  const [file, setFile] = useState(null), [playing, setPlaying] = useState(false), [prog, setProg] = useState(null), [msg, setMsg] = useState("");
+  const canvas = useRef(null), a = useRef({ run: 0, nodes: [], level: 0 }), timer = useRef(null);
+  const stop = () => { a.current.run++; a.current.nodes.forEach(n => { try { n.stop(); } catch {} }); a.current.nodes = []; a.current.an = null; setPlaying(false); };
+  useEffect(() => () => { stop(); clearInterval(timer.current); a.current.ctx?.close(); }, []);
+  useEffect(() => {
+    let raf; const c = canvas.current.getContext("2d");
+    const data = new Uint8Array(512);
+    const box = (col, x, y, w, h) => { c.fillStyle = col; c.fillRect(x, y, w, h); };
+    const dot = (col, x, y, rx, ry = rx) => { c.fillStyle = col; c.beginPath(); c.ellipse(x, y, rx, ry, 0, 0, 7); c.fill(); };
+    const draw = t => {
+      let l = 0;
+      if (a.current.an) { a.current.an.getByteTimeDomainData(data); l = Math.min(1, Math.sqrt(data.reduce((s, v) => s + ((v - 128) / 128) ** 2, 0) / 512) * 6); }
+      const [sky, ground] = THEMES[theme];
+      box(sky, 0, 0, 640, 360); box(ground, 0, 280, 640, 80);
+      if (theme === "classroom") { box("#1f5c46", 60, 50, 220, 130); c.fillStyle = "#fff"; c.font = "24px sans-serif"; c.fillText("E = mc²", 110, 120); }
+      if (theme === "space") for (let i = 0; i < 60; i++) dot("#fff", (i * 137) % 640, (i * 71) % 270, 1.5);
+      if (theme === "park") { dot("#ffe066", 540, 70, 35); box("#6b4226", 100, 180, 22, 100); dot("#2f7d3b", 111, 165, 60); }
+      const y = 170 - l * 6 + Math.sin(t / 600) * 2;
+      if (girl) dot("#2a1b2e", 400, y + 15, 76, 90);
+      box(girl ? "#e8548a" : "#6366F1", 345, y + 55, 110, 130);
+      dot("#efb98e", 400, y, 62); dot("#2a1b2e", 400, y - 42, 58, 28);
+      const blink = t % 3500 < 120 ? 1 : 7;
+      dot("#161616", 378, y - 5, 6, blink); dot("#161616", 422, y - 5, 6, blink);
+      dot("#7a1f36", 400, y + 30, 18 - l * 4, 2 + l * 18);
+      raf = requestAnimationFrame(draw);
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [theme, girl]);
+  const apply = () => {
+    const p = prompt.toLowerCase();
+    setTheme(/space|star|মহাকাশ/.test(p) ? "space" : /park|garden|outdoor|পার্ক|বাগান/.test(p) ? "park" : /class|school|science|ক্লাস|বিজ্ঞান/.test(p) ? "classroom" : "studio");
+    setGirl(/girl|woman|মেয়ে|মেয়ে/.test(p));
+  };
+  const play = async () => {
+    stop(); const s = a.current, run = s.run;
+    try {
+      s.ctx = s.ctx || new (window.AudioContext || window.webkitAudioContext)(); await s.ctx.resume();
+      const ctx = s.ctx, an = ctx.createAnalyser(); an.fftSize = 512; an.connect(ctx.destination);
+      let last;
+      if (file) {
+        const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+        if (run !== s.run) return;
+        last = ctx.createBufferSource(); last.buffer = buf; last.connect(an); last.start(); s.nodes = [last];
+      } else for (let i = 0; i < 30; i++) {
+        const o = ctx.createOscillator(), g = ctx.createGain(), at = ctx.currentTime + i * .2 + Math.floor(i / 7) * .3;
+        o.type = "triangle"; o.frequency.value = 180 + (i * 47) % 110;
+        g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(.3, at + .06); g.gain.linearRampToValueAtTime(0, at + .17);
+        o.connect(g); g.connect(an); o.start(at); o.stop(at + .18); s.nodes.push(o); last = o;
+      }
+      s.an = an; setPlaying(true); setMsg("");
+      last.onended = () => { if (run === s.run) stop(); };
+    } catch { setMsg("That file could not be played. Try an MP3 or WAV."); }
+  };
+  const render = () => {
+    clearInterval(timer.current); let p = 0; setProg(0);
+    // TODO: record canvas.captureStream() plus audio with MediaRecorder for a real export
+    timer.current = setInterval(() => { p += 5; setProg(p); if (p >= 100) clearInterval(timer.current); }, 120);
+  };
+  return <div className="grid lg:grid-cols-3 gap-4">
+    <div className="lg:col-span-2 space-y-3">
+      <canvas ref={canvas} width="640" height="360" className="w-full rounded-2xl" aria-label="2D character preview"/>
+      <div className="flex flex-wrap gap-2"><button className="btn pri" onClick={playing ? stop : play}>{playing ? <Square size={16}/> : <Play size={16}/>}{playing ? "Stop" : "Play preview"}</button>
+        <button className="btn" onClick={render} disabled={prog !== null && prog < 100}><Clapperboard size={16}/>Render & Export Video</button></div>
+      {prog !== null && <p role="status" className="text-sm text-indigo-300">{prog < 100 ? `Rendering ${prog}%` : "Export simulation finished. No video file was created."}</p>}
+    </div>
+    <div className="card space-y-3 self-start">
+      <Label t="Describe your video"><textarea rows="3" className="field" value={prompt} onChange={e => setPrompt(e.target.value)}/></Label>
+      <button className="btn pri w-full" onClick={apply}>Apply prompt</button>
+      <Label t="Background"><select className="field capitalize" value={theme} onChange={e => setTheme(e.target.value)}>{Object.keys(THEMES).map(k => <option key={k}>{k}</option>)}</select></Label>
+      <label className="btn w-full cursor-pointer"><Upload size={16}/><span className="truncate">{file ? file.name : "Upload voiceover"}</span><input type="file" accept="audio/*" className="sr-only" onChange={e => { stop(); setFile(e.target.files[0] || null); }}/></label>
+      {!file && <p className="text-xs text-slate-400">Sample project loaded, with a built-in tone track.</p>}
+      <p className="text-sm text-amber-300">{msg}</p>
+    </div>
+  </div>;
+}
+
+function App() {
+  const [tab, setTab] = useState(0), [open, setOpen] = useState(false);
+  const [voices, setVoices] = useState(() => load("vt-voices", [
+    { id: "s1", name: "Sample: নীলা", lang: "bn-BD", pitch: 1.3, source: "sample profile" },
+    { id: "s2", name: "Sample: Arif", lang: "en-US", pitch: .8, source: "sample profile" },
+  ]));
+  useEffect(() => save("vt-voices", voices), [voices]);
+  return <div className="md:flex min-h-full">
+    <aside className="md:w-60 shrink-0 p-4 md:border-r border-slate-800">
+      <div className="flex justify-between items-center"><strong className="text-lg">VoiceToon <span className="text-indigo-400">AI</span></strong>
+        <button className="btn md:hidden" aria-label="Menu" aria-expanded={open} onClick={() => setOpen(!open)}><Menu size={18}/></button></div>
+      <nav className={(open ? "block" : "hidden") + " md:block mt-4 space-y-1"}>{TABS.map(([n, Icon], i) =>
+        <button key={n} className={"btn w-full !justify-start " + (tab === i ? "pri" : "!bg-transparent")} onClick={() => { setTab(i); setOpen(false); }}><Icon size={18}/>{n}</button>)}</nav>
+    </aside>
+    <main className="flex-1 p-4 md:p-8 max-w-5xl min-w-0">
+      <h1 className="text-2xl font-bold mb-4">{TABS[tab][0]}</h1>
+      {tab === 0 ? <Clone voices={voices} setVoices={setVoices}/> : tab === 1 ? <Tts voices={voices}/> : tab === 2 ? <Stt/> : <Animate/>}
+    </main>
+  </div>;
+}
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
